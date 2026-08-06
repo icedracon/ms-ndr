@@ -1,0 +1,18 @@
+[package]
+name = "ms-ndr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust NDR (Network Data Representation) marshaling — the DCE/RPC transfer syntax (MS-RPCE, little-endian): aligned primitives, conformant & varying arrays, unique (referent) pointers, and conformant-varying UTF-16 strings. No FFI."
+license = "MIT"
+repository = "https://github.com/icedracon/ms-ndr"
+documentation = "https://docs.rs/ms-ndr"
+readme = "README.md"
+keywords = ["ndr", "dcerpc", "msrpc", "marshaling", "windows"]
+categories = ["parser-implementations", "encoding", "os::windows-apis"]
+
+[dependencies]
+thiserror = "2"
+
+[badges]
+maintenance = { status = "actively-developed" }
