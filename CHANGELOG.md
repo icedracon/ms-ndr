@@ -7,6 +7,17 @@ project adheres to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-08-27
+
+### Fixed
+
+- Treat zero/one-byte alignment as a no-op instead of panicking on modulo by zero.
+- Use checked/saturating decoder position arithmetic so public alignment and length inputs cannot
+  overflow or make `remaining()` underflow.
+- Reject conformant-varying strings whose `offset + actual_count` exceeds `max_count`.
+- Add regression tests for zero alignment, alignment past the buffer and inconsistent varying
+  bounds.
+
 ## [0.1.1] — 2026-08-14
 
 ### Fixed

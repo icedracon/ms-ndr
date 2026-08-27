@@ -36,6 +36,9 @@ impl NdrEncoder {
     /// Pad with zero bytes up to an `a`-byte boundary. Public so callers can align a union
     /// arm or struct to its natural alignment (NDR aligns an aggregate to its largest member).
     pub fn align(&mut self, a: usize) {
+        if a <= 1 {
+            return;
+        }
         while self.buf.len() % a != 0 {
             self.buf.push(0);
         }
@@ -113,12 +116,19 @@ impl<'a> NdrDecoder<'a> {
     }
 
     pub fn align(&mut self, a: usize) {
-        while self.pos % a != 0 {
-            self.pos += 1;
+        if a <= 1 {
+            return;
+        }
+        let remainder = self.pos % a;
+        if remainder != 0 {
+            self.pos = self.pos.saturating_add(a - remainder);
         }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos + n;
+        let end = self.pos.checked_add(n).ok_or(NdrError::Underrun {
+            need: n,
+            pos: self.pos,
+        })?;
         if end > self.buf.len() {
             return Err(NdrError::Underrun {
                 need: n,
@@ -151,10 +161,37 @@ impl<'a> NdrDecoder<'a> {
     }
 
     /// Read a conformant+varying wide string; returns it without the trailing NUL.
+    ///
+    /// # Bounded allocation
+    ///
+    /// The `actual_count` field is attacker-controlled (comes off the wire).
+    /// A naive `Vec::with_capacity(actual)` here would let a remote peer
+    /// trigger a multi-GB allocation before we notice the buffer is short.
+    /// This decoder preflights the size against the remaining buffer: if
+    /// `actual * 2` bytes aren't physically available, we return
+    /// `NdrError::Underrun` before touching the allocator.
     pub fn conformant_varying_wstr(&mut self) -> Result<String> {
-        let _max = self.u32()?;
-        let _offset = self.u32()?;
+        let max = self.u32()?;
+        let offset = self.u32()?;
         let actual = self.u32()? as usize;
+        if offset > max || actual > (max - offset) as usize {
+            return Err(NdrError::Underrun {
+                need: actual,
+                pos: self.pos,
+            });
+        }
+        // Bounded preflight: refuse to allocate for more bytes than the
+        // buffer can supply. Also guards against overflow on 32-bit hosts.
+        let need = actual.checked_mul(2).ok_or(NdrError::Underrun {
+            need: usize::MAX,
+            pos: self.pos,
+        })?;
+        if need > self.remaining() {
+            return Err(NdrError::Underrun {
+                need,
+                pos: self.pos,
+            });
+        }
         let mut units = Vec::with_capacity(actual);
         for _ in 0..actual {
             units.push(self.u16()?);
@@ -171,7 +208,7 @@ impl<'a> NdrDecoder<'a> {
     }
 
     pub fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.buf.len().saturating_sub(self.pos)
     }
     pub fn position(&self) -> usize {
         self.pos
@@ -219,5 +256,84 @@ mod tests {
             d.u32(),
             Err(NdrError::Underrun { need: 4, pos: 0 })
         ));
+    }
+
+    /// Regression: a hostile wire response with `actual_count = 0x7FFF_FFFF`
+    /// used to reach `Vec::with_capacity(2_147_483_647)` — a multi-GB
+    /// allocation for zero payload bytes. The bounded preflight in
+    /// `conformant_varying_wstr` must reject this in microseconds, not
+    /// after touching the allocator.
+    #[test]
+    fn wstr_rejects_hostile_actual_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // max
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // offset
+        bytes.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // actual (hostile)
+                                                                // no wchar payload follows
+        let mut d = NdrDecoder::new(&bytes);
+        let start = std::time::Instant::now();
+        let r = d.conformant_varying_wstr();
+        let elapsed_ms = start.elapsed().as_millis();
+        assert!(
+            matches!(r, Err(NdrError::Underrun { .. })),
+            "expected Underrun, got {r:?}"
+        );
+        assert!(
+            elapsed_ms < 50,
+            "preflight must reject in <50ms, took {elapsed_ms}ms — probably allocated"
+        );
+    }
+
+    /// Boundary: `actual_count` that would overflow `usize::checked_mul(2)`
+    /// on 32-bit targets. On 64-bit it's just a very large `need`; both
+    /// must return Underrun cleanly, never panic.
+    #[test]
+    fn wstr_rejects_actual_count_overflow() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // max u32
+        let mut d = NdrDecoder::new(&bytes);
+        assert!(matches!(
+            d.conformant_varying_wstr(),
+            Err(NdrError::Underrun { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_alignment_is_a_noop() {
+        let mut e = NdrEncoder::new();
+        e.u8(1);
+        e.align(0);
+        assert_eq!(e.into_bytes(), vec![1]);
+
+        let bytes = [1u8];
+        let mut d = NdrDecoder::new(&bytes);
+        d.align(0);
+        assert_eq!(d.u8().unwrap(), 1);
+    }
+
+    #[test]
+    fn alignment_past_end_reports_underrun() {
+        let bytes = [1u8];
+        let mut d = NdrDecoder::new(&bytes);
+        assert_eq!(d.u8().unwrap(), 1);
+        d.align(4);
+        assert_eq!(d.remaining(), 0);
+        assert!(matches!(
+            d.u32(),
+            Err(NdrError::Underrun { need: 4, pos: 4 })
+        ));
+    }
+
+    #[test]
+    fn wstr_rejects_inconsistent_varying_bounds() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // max
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // offset == max
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // actual exceeds max - offset
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let mut d = NdrDecoder::new(&bytes);
+        assert!(d.conformant_varying_wstr().is_err());
     }
 }

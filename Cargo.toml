@@ -1,6 +1,6 @@
 [package]
 name = "ms-ndr"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.74"
 description = "Pure-Rust NDR (Network Data Representation) marshaling — the DCE/RPC transfer syntax (MS-RPCE, little-endian): aligned primitives, conformant & varying arrays, unique (referent) pointers, and conformant-varying UTF-16 strings. No FFI."
